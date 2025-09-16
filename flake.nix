@@ -1,38 +1,68 @@
 {
-  description = "Jinsong Hong Reinforcement Learning Package";
+  description = "MuJoCo + SB3 (Walker2D) env — Nix provides heavy deps, sb3 via PyPI; CPU & CUDA shells";
 
+  #! inputs: 이 플레이크가 의존하는 다른 플레이크(소스)를 선언
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-24.05";
-    flake-utils.url = "github:numtide/flake-utils";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-25.05"; #! nixpkgs.url: 패키지 저장소의 버전 선택
+    flake-utils.url = "github:numtide/flake-utils"; #! flake-utils.url: 여러 시스템 지원을 위한 유틸리티 ex: x86_64-linux, aarch64-linux 등
   };
-
+  
+  #! outputs: 이 플레이크가 제공하는 결과물(패키지, dev shell, 앱 등)을 정의
   outputs = { self, nixpkgs, flake-utils }:
     flake-utils.lib.eachDefaultSystem (system:
       let
         pkgs = import nixpkgs {
           inherit system;
-          # 일부 바이너리 패키지(torch-bin 등)를 사용할 수도 있어서 허용합니다.
           config.allowUnfree = true;
         };
+        lib = pkgs.lib;
 
-        # PyPI 생태계 호환성이 넓은 3.11로 고정
-        python = pkgs.python311;
+        # Python 3.12 사용 (패키지 커버리지/호환성 양호)
+        py = pkgs.python312;
+        ps = pkgs.python312Packages;
 
-        # 파이썬 런타임(해당 프로젝트에 필요한 패키지 번들)
-        pythonEnv = python.withPackages (ps: with ps; [
-          numpy
-          scipy
-          matplotlib
-          gymnasium
-          mujoco           # pip의 `mujoco` 파이썬 바인딩
-          glfw             # pip의 `glfw`
-          pyopengl         # pip의 `PyOpenGL`
-          stable-baselines3
-          torch            # CPU 기본; CUDA는 별도 주석 참고
-          # tensorboard    # 필요 시 주석 해제
+        # 토치: 채널에 따라 이름이 pytorch 또는 torch 인 경우가 있어 분기
+        pytorchCpu  = if ps ? pytorch then ps.pytorch else ps.torch;
+        pytorchCuda = (if ps ? pytorch then ps.pytorch else ps.torch).override {
+          cudaSupport  = true;
+          cudnnSupport = true;
+        };
+
+        #! cpu사용 파이썬 런타임 번들
+        basePyCpu = py.withPackages (p: [ #! p: p를 입력으로 받고 리스트를 반환하는 람다함수
+          p.numpy
+          p.scipy
+          p.matplotlib
+          p.gymnasium
+          p.mujoco
+          p.glfw
+          p.pyopengl
+          p.packaging
+          pytorchCpu
+          p.pip
+          p.setuptools
+          p.wheel
+          p.virtualenv
         ]);
 
-        # GLFW 렌더링 및 X11 창 생성을 위한 시스템 라이브러리들
+        #! Cuda사용 파이썬 런타임 번들
+        basePyCuda = py.withPackages (p: [
+          p.numpy
+          p.scipy
+          p.matplotlib
+          p.gymnasium
+          p.mujoco
+          p.glfw
+          p.pyopengl
+          p.packaging
+          pytorchCuda
+          p.pip
+          p.setuptools
+          p.wheel
+          p.virtualenv
+        ]);
+
+        # OpenGL/GLFW/X11 런타임 + 점검 도구
         runtimeLibs = with pkgs; [
           glfw
           mesa
@@ -43,44 +73,90 @@
           xorg.libXrandr
           xorg.libXinerama
           xorg.libXext
-          # 원격/헤드리스 환경에서 Xvfb 등을 쓸 때 유용
           xorg.xorgserver
+          mesa-demos   # glxinfo, glxgears
+          pciutils     # lspci
+          git
         ];
 
-        # 현재 작업 디렉토리(프로젝트 루트)에서 파이썬 스크립트를 실행하는 래퍼
-        mkApp = name: scriptPath:
+        #! shellHook: nix develop으로 dev shell 진입 시 실행되는 스크립트
+
+        # venv 안에 sb3 설치(없을 때만) + 활성화
+        # --system-site-packages 로 venv 가 Nix 제공 패키지(토치/짐/뮤조코)를 볼 수 있게 함.
+        mkVenvHook = pyInterp: ''
+          export MUJOCO_GL=glfw
+          if [ ! -d .venv ]; then
+            ${pyInterp}/bin/python -m venv --system-site-packages .venv
+          fi
+          source .venv/bin/activate
+          python - <<'PY'
+import importlib.util, sys
+sys.exit(0 if importlib.util.find_spec("stable_baselines3") else 1)
+PY
+          if [ $? -ne 0 ]; then
+            echo "[devShell] Installing stable-baselines3 from PyPI (pinned)…"
+            # SB3 는 PyTorch>=2.3, Gymnasium>=0.29 요구. 토치/짐은 Nix가 제공하므로 --no-deps 로 충돌 방지.
+            pip install --no-deps stable-baselines3==2.6.0
+          fi
+        '';
+
+        # 앱 래퍼: venv 활성화 뒤 스크립트 실행
+        mkApp = name: pyInterp: scriptPath:
           pkgs.writeShellApplication {
             inherit name;
-            runtimeInputs = runtimeLibs ++ [ pythonEnv ];
+            runtimeInputs = runtimeLibs ++ [ pyInterp ];
             text = ''
-              # 환경 코드에서 이미 MUJOCO_GL="glfw" 로 강제하지만,
-              # 쉘에서도 동일하게 명시(가독성/명시성 목적).
               export MUJOCO_GL=glfw
-              exec ${pythonEnv}/bin/python ${scriptPath} "$@"
+              if [ ! -d .venv ]; then
+                ${pyInterp}/bin/python -m venv --system-site-packages .venv
+              fi
+              . ./.venv/bin/activate
+              python - <<'PY'
+import importlib.util, sys
+sys.exit(0 if importlib.util.find_spec("stable_baselines3") else 1)
+PY
+              if [ $? -ne 0 ]; then
+                echo "[app] Installing stable-baselines3 from PyPI (pinned)…"
+                pip install --no-deps stable-baselines3==2.6.0
+              fi
+              exec python ${scriptPath} "$@"
             '';
           };
       in
       {
-        # 개발용 쉘: `nix develop` 로 진입
+        # CPU dev shell
         devShells.default = pkgs.mkShell {
-          packages = runtimeLibs ++ [ pythonEnv ];
+          packages = runtimeLibs ++ [ basePyCpu ];
+          shellHook = mkVenvHook basePyCpu;
+        };
+
+        # CUDA dev shell
+        devShells.cuda = pkgs.mkShell {
+          packages = runtimeLibs ++ [
+            basePyCuda
+            pkgs.cudaPackages.cudatoolkit
+            pkgs.cudaPackages.cudnn
+          ];
           shellHook = ''
-            export MUJOCO_GL=glfw
-            echo
-            echo "MuJoCo + SB3 dev shell is ready."
-            echo "Examples:"
-            echo "  python Train.py"
-            echo "  python Test.py ppo_walker2d_model.zip"
-            echo "  python continue_train.py -path models/PPO_9900000_steps.zip --continue-training"
-            echo
+            ${mkVenvHook basePyCuda}
+            # CUDA 런타임 경로
+            export LD_LIBRARY_PATH=${pkgs.cudaPackages.cudatoolkit}/lib:${pkgs.cudaPackages.cudnn}/lib:$LD_LIBRARY_PATH
+            echo "[cuda shell] Quick CUDA check:"
+            python - <<'PY'
+import torch
+print("CUDA available:", torch.cuda.is_available())
+print("Device count  :", torch.cuda.device_count())
+print("CUDA version  :", getattr(torch.version, "cuda", None))
+print("Device 0      :", torch.cuda.get_device_name(0) if torch.cuda.is_available() else "-")
+PY
           '';
         };
 
-        # 원클릭 실행용 앱들: `nix run .#train` 등
+        # 원클릭 실행 (현재 디렉토리 기준으로 .venv 활성화 후 실행)
         apps = {
-          train    = { type = "app"; program = "${mkApp "train"    "./Train.py"}/bin/train"; };
-          test     = { type = "app"; program = "${mkApp "test"     "./Test.py"}/bin/test"; };
-          continue = { type = "app"; program = "${mkApp "continue" "./continue_train.py"}/bin/continue"; };
+          train    = { type = "app"; program = "${mkApp "train"    basePyCpu "./Train.py"}/bin/train"; };
+          test     = { type = "app"; program = "${mkApp "test"     basePyCpu "./Test.py"}/bin/test"; };
+          continue = { type = "app"; program = "${mkApp "continue" basePyCpu "./continue_train.py"}/bin/continue"; };
         };
       });
 }
